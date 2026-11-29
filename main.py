@@ -20,7 +20,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 VOICE_DEFAULT = "vi-VN-NamMinhNeural"
 CHAT_VOICE_DEFAULT = "vi-VN-HoaiMyNeural"
 ALLOWED_VOICES = {"vi-VN-NamMinhNeural", "vi-VN-HoaiMyNeural"}
-GEMINI_MODEL = "Gemini 3.5 Flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 audio_lock = asyncio.Lock()
