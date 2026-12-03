@@ -67,6 +67,16 @@ async def ask_gemini_from_wav(wav_bytes: bytes) -> str:
     return reply_text or "Mình chưa nghe rõ, bạn nói lại giúp mình nhé."
 
 
+def split_first_sentence(text: str) -> list[str]:
+    """Tách câu đầu (khoảng 60-250 ký tự) để có tiếng sớm; phần còn lại đọc một lượt."""
+    for i in range(60, min(len(text) - 1, 250)):
+        if text[i] in ".!?\n" and text[i + 1].isspace():
+            rest = text[i + 1:].strip()
+            if rest:
+                return [text[: i + 1], rest]
+    return [text]
+
+
 async def stream_tts_pcm(text: str, voice: str):
     process = await asyncio.create_subprocess_exec(
         "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -82,10 +92,22 @@ async def stream_tts_pcm(text: str, voice: str):
 
     async def feed():
         try:
-            async for event in edge_tts.Communicate(text, voice).stream():
-                if event["type"] == "audio":
-                    process.stdin.write(event["data"])
-                    await process.stdin.drain()
+            for part in split_first_sentence(text):
+                for attempt in range(3):
+                    got_audio = False
+                    try:
+                        async for event in edge_tts.Communicate(part, voice).stream():
+                            if event["type"] == "audio":
+                                got_audio = True
+                                process.stdin.write(event["data"])
+                                await process.stdin.drain()
+                        break
+                    except Exception as exc:
+                        print(f"edge-tts attempt {attempt + 1}: {str(exc)[:80]}", flush=True)
+                        # đã có tiếng thì không đọc lại, tránh lặp câu
+                        if got_audio or attempt == 2:
+                            raise
+                        await asyncio.sleep(0.7 * (attempt + 1))
         finally:
             process.stdin.close()
 
