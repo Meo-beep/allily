@@ -2,7 +2,6 @@ import asyncio
 import io
 import os
 import secrets
-import subprocess
 import wave
 
 import edge_tts
@@ -27,7 +26,7 @@ audio_lock = asyncio.Lock()
 
 
 class TTSRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=500)
+    text: str = Field(min_length=1, max_length=5000)
     voice: str = Field(default=VOICE_DEFAULT, max_length=80)
 
 
@@ -68,6 +67,53 @@ async def ask_gemini_from_wav(wav_bytes: bytes) -> str:
     return reply_text or "Mình chưa nghe rõ, bạn nói lại giúp mình nhé."
 
 
+async def stream_tts_pcm(text: str, voice: str):
+    process = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-probesize", "1024", "-analyzeduration", "0",
+        "-f", "mp3", "-i", "pipe:0",
+        "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000",
+        "-flush_packets", "1", "pipe:1",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    queue = asyncio.Queue()  # edge-tts không bị chặn bởi tốc độ phát của ESP32
+
+    async def feed():
+        try:
+            async for event in edge_tts.Communicate(text, voice).stream():
+                if event["type"] == "audio":
+                    process.stdin.write(event["data"])
+                    await process.stdin.drain()
+        finally:
+            process.stdin.close()
+
+    async def drain():
+        try:
+            while chunk := await process.stdout.read(4096):
+                queue.put_nowait(chunk)
+        finally:
+            queue.put_nowait(None)
+
+    feeder = asyncio.create_task(feed())
+    drainer = asyncio.create_task(drain())
+    try:
+        sent = False
+        while (chunk := await queue.get()) is not None:
+            sent = True
+            yield chunk
+        await feeder  # lỗi edge-tts thì báo lỗi, không giả vờ đã xong
+        if not sent:
+            raise RuntimeError("No audio data received from TTS")
+    finally:
+        feeder.cancel()
+        drainer.cancel()
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
 @app.get("/health")
 def health():
     return {"ok": True, "service": "lili-tts"}
@@ -83,51 +129,37 @@ async def tts(req: TTSRequest, x_tts_token: str = Header(default="")):
     if req.voice not in ALLOWED_VOICES:
         raise HTTPException(status_code=400, detail="Unsupported voice")
 
+    # Gửi PCM ngay trong lúc edge-tts đang tạo, không đợi xong cả câu trả lời
+    stream = stream_tts_pcm(text, req.voice)
     try:
-        async with audio_lock:
-            communicate = edge_tts.Communicate(text, req.voice)
-            mp3_buf = io.BytesIO()
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    mp3_buf.write(chunk["data"])
-            mp3_bytes = mp3_buf.getvalue()
-            if not mp3_bytes:
-                raise RuntimeError("No audio data received from TTS")
-
-            proc = subprocess.run(
-                [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error",
-                    "-i", "pipe:0",
-                    "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000",
-                    "pipe:1",
-                ],
-                input=mp3_bytes,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
-            )
-            if proc.returncode != 0 or not proc.stdout:
-                raise RuntimeError(
-                    proc.stderr.decode("utf-8", errors="ignore") or "ffmpeg conversion failed"
-                )
-
-            return Response(
-                content=proc.stdout,
-                media_type="application/octet-stream",
-                headers={
-                    "X-Audio-Format": "pcm_s16le",
-                    "X-Sample-Rate": "16000",
-                    "X-Channels": "1",
-                },
-            )
+        # Chờ mẩu đầu tiên rồi mới trả 200, để lỗi TTS vẫn thành 502/504
+        first = await asyncio.wait_for(anext(stream), timeout=20)
     except asyncio.TimeoutError:
+        await stream.aclose()
         raise HTTPException(status_code=504, detail="TTS timeout")
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=504, detail="Audio conversion timeout")
-    except HTTPException:
-        raise
+    except StopAsyncIteration:
+        raise HTTPException(status_code=502, detail="TTS failed: no audio")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"TTS failed: {str(exc)[:200]}")
+
+    async def body():
+        try:
+            yield first
+            async for pcm in stream:
+                yield pcm
+        finally:
+            await stream.aclose()
+
+    return StreamingResponse(
+        body(),
+        media_type="application/octet-stream",
+        headers={
+            "X-Audio-Format": "pcm_s16le",
+            "X-Sample-Rate": "16000",
+            "X-Channels": "1",
+            "Cache-Control": "no-cache, no-transform",
+        },
+    )
 
 
 @app.post("/chat")
