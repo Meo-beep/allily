@@ -2,7 +2,9 @@ import asyncio
 import io
 import os
 import secrets
+import time
 import wave
+from contextlib import asynccontextmanager
 
 import edge_tts
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
@@ -11,7 +13,13 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Lili Vietnamese TTS & Voice", version="1.1.0")
+@asynccontextmanager
+async def lifespan(_app):
+    spawn(warm_tts("startup"))  # chạy thử TTS một lần ngay khi máy chủ bật, để lần gọi thật không bị nguội
+    yield
+
+
+app = FastAPI(title="Lili Vietnamese TTS & Voice", version="1.2.0", lifespan=lifespan)
 
 TOKEN = os.getenv("TTS_API_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -23,6 +31,21 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 audio_lock = asyncio.Lock()
+
+FIRST_SENTENCE_MIN = 40   # câu đầu tối thiểu bao nhiêu ký tự (nhỏ hơn thì có tiếng sớm hơn)
+WARM_IDLE_S = 180         # im lặng quá bấy nhiêu giây thì /health làm nóng lại đường TTS
+
+_last_tts = 0.0           # lần cuối đường TTS được dùng (hoặc làm nóng)
+_warming = False
+_bg_tasks = set()
+
+
+def spawn(coro):
+    """Chạy nền, giữ tham chiếu để tác vụ không bị dọn mất."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
 
 
 class TTSRequest(BaseModel):
@@ -68,8 +91,8 @@ async def ask_gemini_from_wav(wav_bytes: bytes) -> str:
 
 
 def split_first_sentence(text: str) -> list[str]:
-    """Tách câu đầu (khoảng 60-250 ký tự) để có tiếng sớm; phần còn lại đọc một lượt."""
-    for i in range(60, min(len(text) - 1, 250)):
+    """Tách câu đầu (khoảng 40-250 ký tự) để có tiếng sớm; phần còn lại đọc một lượt."""
+    for i in range(FIRST_SENTENCE_MIN, min(len(text) - 1, 250)):
         if text[i] in ".!?\n" and text[i + 1].isspace():
             rest = text[i + 1:].strip()
             if rest:
@@ -77,7 +100,9 @@ def split_first_sentence(text: str) -> list[str]:
     return [text]
 
 
-async def stream_tts_pcm(text: str, voice: str):
+async def stream_tts_pcm(text: str, voice: str, label: str = "TTS"):
+    t0 = time.monotonic()
+    tm = {}  # các mốc thời gian, in ra log của Render để biết chậm ở bước nào
     process = await asyncio.create_subprocess_exec(
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-probesize", "1024", "-analyzeduration", "0",
@@ -88,6 +113,7 @@ async def stream_tts_pcm(text: str, voice: str):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
+    tm["spawn"] = time.monotonic() - t0
     queue = asyncio.Queue()  # edge-tts không bị chặn bởi tốc độ phát của ESP32
 
     async def feed():
@@ -99,6 +125,7 @@ async def stream_tts_pcm(text: str, voice: str):
                         async for event in edge_tts.Communicate(part, voice).stream():
                             if event["type"] == "audio":
                                 got_audio = True
+                                tm.setdefault("edge_first", time.monotonic() - t0)
                                 process.stdin.write(event["data"])
                                 await process.stdin.drain()
                         break
@@ -122,12 +149,19 @@ async def stream_tts_pcm(text: str, voice: str):
     drainer = asyncio.create_task(drain())
     try:
         sent = False
+        total = 0
         while (chunk := await queue.get()) is not None:
-            sent = True
+            if not sent:
+                sent = True
+                tm["first_pcm"] = time.monotonic() - t0
+                print(f"[{label}] chars={len(text)} spawn={tm.get('spawn', 0):.2f}s "
+                      f"edge_first={tm.get('edge_first', 0):.2f}s first_pcm={tm['first_pcm']:.2f}s", flush=True)
+            total += len(chunk)
             yield chunk
         await feeder  # lỗi edge-tts thì báo lỗi, không giả vờ đã xong
         if not sent:
             raise RuntimeError("No audio data received from TTS")
+        print(f"[{label}] done total={time.monotonic() - t0:.2f}s pcm={total / 32000:.1f}s of audio", flush=True)
     finally:
         feeder.cancel()
         drainer.cancel()
@@ -136,14 +170,37 @@ async def stream_tts_pcm(text: str, voice: str):
         await process.wait()
 
 
+async def warm_tts(reason: str):
+    """Đọc thử một câu rất ngắn rồi bỏ âm thanh: làm nóng ffmpeg, kết nối mạng, thư viện."""
+    global _warming, _last_tts
+    if _warming:
+        return
+    _warming = True
+    t0 = time.monotonic()
+    try:
+        async for _ in stream_tts_pcm("Xin chào", VOICE_DEFAULT, label="WARM"):
+            pass
+        print(f"[WARM] {reason} xong sau {time.monotonic() - t0:.2f}s", flush=True)
+    except Exception as exc:
+        print(f"[WARM] {reason} lỗi: {str(exc)[:80]}", flush=True)
+    finally:
+        _warming = False
+        _last_tts = time.monotonic()
+
+
 @app.get("/health")
-def health():
+async def health():
+    # Lili gọi /health lúc bắt đầu ghi âm. Nếu đường TTS đã nguội thì làm nóng trong lúc bạn đang nói.
+    if _last_tts == 0.0 or time.monotonic() - _last_tts > WARM_IDLE_S:
+        spawn(warm_tts("health"))
     return {"ok": True, "service": "lili-tts"}
 
 
 @app.post("/tts")
 async def tts(req: TTSRequest, x_tts_token: str = Header(default="")):
+    global _last_tts
     verify_token(x_tts_token)
+    _last_tts = time.monotonic()
 
     text = req.text.strip()
     if not text:
