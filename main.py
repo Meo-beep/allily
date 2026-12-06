@@ -77,6 +77,10 @@ def split_first_sentence(text: str) -> list[str]:
     return [text]
 
 
+MAX_EDGE_ATTEMPTS = 4
+FIRST_AUDIO_TIMEOUT = 4.0  # edge-tts bình thường trả tiếng đầu trong 1-2 giây
+
+
 async def stream_tts_pcm(text: str, voice: str):
     process = await asyncio.create_subprocess_exec(
         "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -93,21 +97,37 @@ async def stream_tts_pcm(text: str, voice: str):
     async def feed():
         try:
             for part in split_first_sentence(text):
-                for attempt in range(3):
+                for attempt in range(MAX_EDGE_ATTEMPTS):
                     got_audio = False
+                    stream = edge_tts.Communicate(part, voice).stream()
                     try:
-                        async for event in edge_tts.Communicate(part, voice).stream():
+                        # Chưa có tiếng đầu mà quá FIRST_AUDIO_TIMEOUT giây thì bỏ, thử lại ngay
+                        while True:
+                            try:
+                                event = await asyncio.wait_for(
+                                    stream.__anext__(),
+                                    timeout=None if got_audio else FIRST_AUDIO_TIMEOUT,
+                                )
+                            except StopAsyncIteration:
+                                break
                             if event["type"] == "audio":
                                 got_audio = True
                                 process.stdin.write(event["data"])
                                 await process.stdin.drain()
+                        if not got_audio:
+                            raise RuntimeError("No audio was received.")
                         break
                     except Exception as exc:
-                        print(f"edge-tts attempt {attempt + 1}: {str(exc)[:80]}", flush=True)
+                        print(f"edge-tts attempt {attempt + 1}: {type(exc).__name__} {str(exc)[:80]}", flush=True)
                         # đã có tiếng thì không đọc lại, tránh lặp câu
-                        if got_audio or attempt == 2:
+                        if got_audio or attempt == MAX_EDGE_ATTEMPTS - 1:
                             raise
-                        await asyncio.sleep(0.7 * (attempt + 1))
+                        await asyncio.sleep(0.15)
+                    finally:
+                        try:
+                            await stream.aclose()
+                        except Exception:
+                            pass
         finally:
             process.stdin.close()
 
