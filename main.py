@@ -124,7 +124,9 @@ async def stream_tts_pcm(text: str, voice: str):
                         # đã có tiếng thì không đọc lại, tránh lặp câu
                         if got_audio or attempt == MAX_EDGE_ATTEMPTS - 1:
                             raise
-                        await asyncio.sleep(0.15)
+                        # 429: Microsoft đang giới hạn tốc độ, chờ lâu hơn mới thử lại
+                        rate_limited = "429" in str(exc)
+                        await asyncio.sleep(0.6 * (attempt + 1) if rate_limited else 0.15)
                     finally:
                         try:
                             await stream.aclose()
@@ -168,13 +170,22 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
     verify_token(x_tts_token)
     if not TAVILY_API_KEY:
         raise HTTPException(status_code=503, detail="TAVILY_API_KEY is not configured")
+    q = req.query.lower()
+    if any(w in q for w in ("giá vàng", "giá bạc", "tỷ giá", "tỉ giá", "chứng khoán", "bitcoin", "giá xăng", "usd", "vn-index", "vnindex")):
+        topic = "finance"
+    elif any(w in q for w in ("tin tức", "thời sự", "mới nhất", "vừa xảy ra", "hôm nay có tin")):
+        topic = "news"
+    else:
+        topic = "general"
     body = {
         "query": req.query,
         "search_depth": "basic",
         "max_results": 4,
         "include_answer": "basic",
-        "topic": "general",
+        "topic": topic,
     }
+    if topic == "news":
+        body["time_range"] = "week"
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.post(
