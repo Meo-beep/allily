@@ -177,7 +177,7 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
     if not TAVILY_API_KEY:
         raise HTTPException(status_code=503, detail="TAVILY_API_KEY is not configured")
     q = strip_accents(req.query)  # câu không dấu hay có dấu đều nhận ra
-    if any(w in q for w in ("gia vang", "gia bac", "ty gia", "chung khoan", "bitcoin", "gia xang", "usd", "vn-index", "vnindex")):
+    if any(w in q for w in ("ty gia", "chung khoan", "bitcoin", "usd", "vn-index", "vnindex")):
         topic = "finance"
     elif any(w in q for w in ("tin tuc", "thoi su", "moi nhat", "vua xay ra", "hom nay co tin")):
         topic = "news"
@@ -192,13 +192,15 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
     }
     if topic == "news":
         body["time_range"] = "week"
+    elif topic == "general":
+        body["country"] = "vietnam"  # ưu tiên nguồn Việt Nam (giá vàng, xăng, tin trong nước)
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(
-                "https://api.tavily.com/search",
-                json=body,
-                headers={"Authorization": f"Bearer {TAVILY_API_KEY}"},
-            )
+            headers = {"Authorization": f"Bearer {TAVILY_API_KEY}"}
+            resp = await client.post("https://api.tavily.com/search", json=body, headers=headers)
+            if resp.status_code in (400, 422) and "country" in body:
+                body.pop("country")  # giá trị quốc gia không được nhận thì tìm lại không lọc
+                resp = await client.post("https://api.tavily.com/search", json=body, headers=headers)
     except Exception as exc:
         print(f"search error: {type(exc).__name__} {str(exc)[:80]}", flush=True)
         raise HTTPException(status_code=504, detail="Search timeout")
@@ -214,8 +216,10 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
         content = str(item.get("content", "")).strip().replace("\n", " ")[:350]
         if content:
             parts.append(f"- {title}: {content}")
+    text = "\n".join(parts)[:1800]
     print(f"search [{topic}] '{req.query[:60]}' -> {len(parts)} parts", flush=True)
-    return {"text": "\n".join(parts)[:1800]}
+    print(f"search result: {text[:300]!r}", flush=True)
+    return {"text": text}
 
 
 @app.get("/health")
