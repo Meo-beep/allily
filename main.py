@@ -2,6 +2,7 @@ import asyncio
 import io
 import os
 import secrets
+import unicodedata
 import wave
 
 import edge_tts
@@ -160,6 +161,11 @@ async def stream_tts_pcm(text: str, voice: str):
         await process.wait()
 
 
+def strip_accents(text: str) -> str:
+    text = text.lower().replace("đ", "d")
+    return "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
+
+
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=200)
 
@@ -170,10 +176,10 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
     verify_token(x_tts_token)
     if not TAVILY_API_KEY:
         raise HTTPException(status_code=503, detail="TAVILY_API_KEY is not configured")
-    q = req.query.lower()
-    if any(w in q for w in ("giá vàng", "giá bạc", "tỷ giá", "tỉ giá", "chứng khoán", "bitcoin", "giá xăng", "usd", "vn-index", "vnindex")):
+    q = strip_accents(req.query)  # câu không dấu hay có dấu đều nhận ra
+    if any(w in q for w in ("gia vang", "gia bac", "ty gia", "chung khoan", "bitcoin", "gia xang", "usd", "vn-index", "vnindex")):
         topic = "finance"
-    elif any(w in q for w in ("tin tức", "thời sự", "mới nhất", "vừa xảy ra", "hôm nay có tin")):
+    elif any(w in q for w in ("tin tuc", "thoi su", "moi nhat", "vua xay ra", "hom nay co tin")):
         topic = "news"
     else:
         topic = "general"
@@ -208,7 +214,7 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
         content = str(item.get("content", "")).strip().replace("\n", " ")[:350]
         if content:
             parts.append(f"- {title}: {content}")
-    print(f"search '{req.query[:60]}' -> {len(parts)} parts", flush=True)
+    print(f"search [{topic}] '{req.query[:60]}' -> {len(parts)} parts", flush=True)
     return {"text": "\n".join(parts)[:1800]}
 
 
