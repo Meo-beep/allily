@@ -177,7 +177,7 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
     if not TAVILY_API_KEY:
         raise HTTPException(status_code=503, detail="TAVILY_API_KEY is not configured")
     q = strip_accents(req.query)  # câu không dấu hay có dấu đều nhận ra
-    if any(w in q for w in ("ty gia", "chung khoan", "bitcoin", "usd", "vn-index", "vnindex")):
+    if any(w in q for w in ("chung khoan", "bitcoin", "vn-index", "vnindex", "co phieu")):
         topic = "finance"
     elif any(w in q for w in ("tin tuc", "thoi su", "moi nhat", "vua xay ra", "hom nay co tin")):
         topic = "news"
