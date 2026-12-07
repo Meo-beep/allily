@@ -179,7 +179,7 @@ async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
     q = strip_accents(req.query)  # câu không dấu hay có dấu đều nhận ra
     if any(w in q for w in ("chung khoan", "bitcoin", "vn-index", "vnindex", "co phieu")):
         topic = "finance"
-    elif any(w in q for w in ("tin tuc", "thoi su", "moi nhat", "vua xay ra", "hom nay co tin")):
+    elif any(w in q for w in ("tin tuc", "thoi su", "vua xay ra", "hom nay co tin", "dang xay ra")):
         topic = "news"
     else:
         topic = "general"
