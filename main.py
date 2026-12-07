@@ -5,6 +5,7 @@ import secrets
 import wave
 
 import edge_tts
+import httpx
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from google import genai
@@ -15,6 +16,7 @@ app = FastAPI(title="Lili Vietnamese TTS & Voice", version="1.1.0")
 
 TOKEN = os.getenv("TTS_API_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
 
 VOICE_DEFAULT = "vi-VN-NamMinhNeural"
 CHAT_VOICE_DEFAULT = "vi-VN-HoaiMyNeural"
@@ -154,6 +156,49 @@ async def stream_tts_pcm(text: str, voice: str):
         if process.returncode is None:
             process.kill()
         await process.wait()
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/search")
+async def search(req: SearchRequest, x_tts_token: str = Header(default="")):
+    """Tra cứu web cho Lili qua Tavily, trả về đoạn chữ ngắn để Gemini dựa vào trả lời."""
+    verify_token(x_tts_token)
+    if not TAVILY_API_KEY:
+        raise HTTPException(status_code=503, detail="TAVILY_API_KEY is not configured")
+    body = {
+        "query": req.query,
+        "search_depth": "basic",
+        "max_results": 4,
+        "include_answer": "basic",
+        "topic": "general",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                "https://api.tavily.com/search",
+                json=body,
+                headers={"Authorization": f"Bearer {TAVILY_API_KEY}"},
+            )
+    except Exception as exc:
+        print(f"search error: {type(exc).__name__} {str(exc)[:80]}", flush=True)
+        raise HTTPException(status_code=504, detail="Search timeout")
+    if resp.status_code != 200:
+        print(f"search HTTP {resp.status_code}: {resp.text[:120]}", flush=True)
+        raise HTTPException(status_code=502, detail="Search failed")
+    data = resp.json()
+    parts = []
+    if data.get("answer"):
+        parts.append("Tóm tắt: " + str(data["answer"]).strip())
+    for item in (data.get("results") or [])[:3]:
+        title = str(item.get("title", "")).strip()
+        content = str(item.get("content", "")).strip().replace("\n", " ")[:350]
+        if content:
+            parts.append(f"- {title}: {content}")
+    print(f"search '{req.query[:60]}' -> {len(parts)} parts", flush=True)
+    return {"text": "\n".join(parts)[:1800]}
 
 
 @app.get("/health")
